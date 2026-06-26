@@ -58,6 +58,12 @@ def _clean_text(value: str | None) -> str:
 	return re.sub(r"\s+", " ", value.replace("\xa0", " ")).strip()
 
 
+def _node_text(node: Tag | None) -> str:
+	if node is None:
+		return ""
+	return _clean_text(node.get_text(" ", strip=True))
+
+
 def _extract_service_item(anchor: Tag, category_name: str) -> ServiceItem | None:
 	title_node = anchor.select_one(".title")
 	if title_node is None:
@@ -67,12 +73,15 @@ def _extract_service_item(anchor: Tag, category_name: str) -> ServiceItem | None
 	duration_node = anchor.select_one(".duration")
 	price_node = anchor.select_one(".price")
 	href = _clean_text(anchor.get("href"))
+	title = _clean_text(title_node.get_text(" ", strip=True))
+	if not title or not href:
+		return None
 
 	return ServiceItem(
-		title=_clean_text(title_node.get_text(" ", strip=True)),
-		category=_clean_text(category_node.get_text(" ", strip=True)) or category_name,
-		price=_clean_text(price_node.get_text(" ", strip=True)) or None,
-		duration=_clean_text(duration_node.get_text(" ", strip=True)) or None,
+		title=title,
+		category=_node_text(category_node) or category_name,
+		price=_node_text(price_node) or None,
+		duration=_node_text(duration_node) or None,
 		href=href,
 		url=urljoin(BASE_URL, href) if href else BASE_URL,
 	)
@@ -81,6 +90,7 @@ def _extract_service_item(anchor: Tag, category_name: str) -> ServiceItem | None
 def parse_pricelist_html(html: str) -> list[ServiceItem]:
 	soup = BeautifulSoup(html, "html.parser")
 	items: list[ServiceItem] = []
+	seen: set[tuple[str, str]] = set()
 
 	for section in soup.select("div.analyzes"):
 		header = section.select_one(".header h2")
@@ -89,6 +99,10 @@ def parse_pricelist_html(html: str) -> list[ServiceItem]:
 		for anchor in section.select("a.analysis"):
 			item = _extract_service_item(anchor, category_name)
 			if item is not None:
+				item_key = (item.title, item.href)
+				if item_key in seen:
+					continue
+				seen.add(item_key)
 				items.append(item)
 
 	return items
