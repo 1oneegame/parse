@@ -55,11 +55,15 @@ class ServiceRecord:
 class ServiceRepository:
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
+        # prepare_threshold=None disables psycopg3 automatic prepared-statement
+        # caching. Without this, pooled connections that execute the same query
+        # repeatedly try to re-create the same named prepared statement on reuse,
+        # which raises DuplicatePreparedStatement from the server.
         self._pool = ConnectionPool(
             dsn,
             min_size=1,
             max_size=5,
-            kwargs={"row_factory": dict_row},
+            kwargs={"row_factory": dict_row, "prepare_threshold": None},
         )
 
     @contextmanager
@@ -225,6 +229,7 @@ class ServiceRepository:
                 cursor.execute(cast(Any, statement))
 
             self._seed_catalog(cursor)
+            self._initialize_iteka_tables(cursor)
             self._backfill_clinics(cursor)
             connection.commit()
 
@@ -806,6 +811,379 @@ class ServiceRepository:
             )
             rows = cursor.fetchall()
         return [self._row_to_dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # i-teka.kz — drugs & pharmacies
+    # ------------------------------------------------------------------
+
+    def _initialize_iteka_tables(self, cursor: Any) -> None:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS iteka_drugs (
+                slug TEXT NOT NULL,
+                city TEXT NOT NULL,
+                drug_id TEXT,
+                name TEXT NOT NULL,
+                image_url TEXT,
+                prescription_required BOOLEAN NOT NULL DEFAULT FALSE,
+                pharmacy_count INTEGER,
+                characteristics JSONB NOT NULL DEFAULT '{}',
+                source_url TEXT NOT NULL,
+                parsed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                detail_fetched_at TIMESTAMPTZ,
+                PRIMARY KEY (slug, city)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS iteka_pharmacies (
+                pharmacy_id TEXT NOT NULL,
+                city TEXT NOT NULL,
+                name TEXT NOT NULL,
+                href TEXT NOT NULL,
+                url TEXT NOT NULL,
+                address TEXT,
+                latitude DOUBLE PRECISION,
+                longitude DOUBLE PRECISION,
+                phones TEXT[] NOT NULL DEFAULT '{}',
+                is_crown BOOLEAN NOT NULL DEFAULT FALSE,
+                has_delivery BOOLEAN NOT NULL DEFAULT FALSE,
+                delivery_description TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (pharmacy_id, city)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS iteka_drug_offers (
+                id BIGSERIAL PRIMARY KEY,
+                drug_slug TEXT NOT NULL,
+                pharmacy_id TEXT NOT NULL,
+                city TEXT NOT NULL,
+                price_kzt NUMERIC,
+                is_open BOOLEAN,
+                has_kaspi_red BOOLEAN NOT NULL DEFAULT FALSE,
+                updated_label TEXT,
+                parsed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (drug_slug, pharmacy_id, city)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS iteka_drug_price_history (
+                id BIGSERIAL PRIMARY KEY,
+                drug_slug TEXT NOT NULL,
+                city TEXT NOT NULL,
+                pharmacy_id TEXT,
+                price_kzt NUMERIC,
+                observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        for statement in [
+            "CREATE INDEX IF NOT EXISTS ix_iteka_drugs_city ON iteka_drugs (city, is_active)",
+            "CREATE INDEX IF NOT EXISTS ix_iteka_drugs_name ON iteka_drugs USING GIN (to_tsvector('simple', name))",
+            "CREATE INDEX IF NOT EXISTS ix_iteka_pharmacies_city ON iteka_pharmacies (city)",
+            "CREATE INDEX IF NOT EXISTS ix_iteka_drug_offers_drug_slug_city ON iteka_drug_offers (drug_slug, city)",
+            "CREATE INDEX IF NOT EXISTS ix_iteka_drug_offers_price ON iteka_drug_offers (price_kzt)",
+            "CREATE INDEX IF NOT EXISTS ix_iteka_drug_price_history_slug ON iteka_drug_price_history (drug_slug, city, observed_at DESC)",
+            # Миграция: добавляем колонку если её ещё нет
+            "ALTER TABLE iteka_drugs ADD COLUMN IF NOT EXISTS detail_fetched_at TIMESTAMPTZ",
+        ]:
+            cursor.execute(cast(Any, statement))
+
+    def upsert_iteka_drugs(self, drugs: list[dict[str, Any]]) -> None:
+        """Upsert список лекарств из i-teka.kz."""
+        if not drugs:
+            return
+        # Сортировка по PK гарантирует единый порядок блокировки строк
+        # и устраняет deadlock при параллельных транзакциях.
+        sorted_drugs = sorted(
+            drugs, key=lambda d: (str(d.get("slug", "")), str(d.get("city", "")))
+        )
+        with self._connect() as connection, connection.cursor() as cursor:
+            for drug in sorted_drugs:
+                cursor.execute(
+                    """
+                    INSERT INTO iteka_drugs (
+                        slug, city, drug_id, name, image_url,
+                        prescription_required, pharmacy_count, characteristics,
+                        source_url, parsed_at, detail_fetched_at
+                    )
+                    VALUES (
+                        %(slug)s, %(city)s, %(drug_id)s, %(name)s, %(image_url)s,
+                        %(prescription_required)s, %(pharmacy_count)s, %(characteristics)s,
+                        %(source_url)s, %(parsed_at)s, %(detail_fetched_at)s
+                    )
+                    ON CONFLICT (slug, city) DO UPDATE SET
+                        drug_id = EXCLUDED.drug_id,
+                        name = EXCLUDED.name,
+                        image_url = EXCLUDED.image_url,
+                        prescription_required = EXCLUDED.prescription_required,
+                        pharmacy_count = EXCLUDED.pharmacy_count,
+                        characteristics = EXCLUDED.characteristics,
+                        source_url = EXCLUDED.source_url,
+                        parsed_at = EXCLUDED.parsed_at,
+                        is_active = TRUE,
+                        detail_fetched_at = CASE
+                            WHEN EXCLUDED.detail_fetched_at IS NOT NULL
+                            THEN EXCLUDED.detail_fetched_at
+                            ELSE iteka_drugs.detail_fetched_at
+                        END
+                    """,
+                    {
+                        **drug,
+                        "characteristics": Jsonb(drug.get("characteristics") or {}),
+                        "detail_fetched_at": drug.get("detail_fetched_at"),
+                    },
+                )
+            connection.commit()
+
+    def upsert_iteka_pharmacies(self, pharmacies: list[dict[str, Any]]) -> None:
+        """Upsert аптек из i-teka.kz."""
+        if not pharmacies:
+            return
+        with self._connect() as connection, connection.cursor() as cursor:
+            for pharmacy in pharmacies:
+                cursor.execute(
+                    """
+                    INSERT INTO iteka_pharmacies (
+                        pharmacy_id, city, name, href, url, address,
+                        latitude, longitude, phones, is_crown,
+                        has_delivery, delivery_description
+                    )
+                    VALUES (
+                        %(pharmacy_id)s, %(city)s, %(name)s, %(href)s, %(url)s, %(address)s,
+                        %(latitude)s, %(longitude)s, %(phones)s, %(is_crown)s,
+                        %(has_delivery)s, %(delivery_description)s
+                    )
+                    ON CONFLICT (pharmacy_id, city) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        href = EXCLUDED.href,
+                        url = EXCLUDED.url,
+                        address = EXCLUDED.address,
+                        latitude = EXCLUDED.latitude,
+                        longitude = EXCLUDED.longitude,
+                        phones = EXCLUDED.phones,
+                        is_crown = EXCLUDED.is_crown,
+                        has_delivery = EXCLUDED.has_delivery,
+                        delivery_description = EXCLUDED.delivery_description,
+                        updated_at = NOW()
+                    """,
+                    pharmacy,
+                )
+            connection.commit()
+
+    def upsert_iteka_drug_offers(self, offers: list[dict[str, Any]]) -> None:
+        """Upsert предложений (цена аптеки на лекарство) из i-teka.kz."""
+        if not offers:
+            return
+        sorted_offers = sorted(
+            offers,
+            key=lambda o: (
+                str(o.get("drug_slug", "")),
+                str(o.get("pharmacy_id", "")),
+                str(o.get("city", "")),
+            ),
+        )
+        with self._connect() as connection, connection.cursor() as cursor:
+            for offer in sorted_offers:
+                cursor.execute(
+                    """
+                    INSERT INTO iteka_drug_offers (
+                        drug_slug, pharmacy_id, city, price_kzt, is_open,
+                        has_kaspi_red, updated_label, parsed_at
+                    )
+                    VALUES (
+                        %(drug_slug)s, %(pharmacy_id)s, %(city)s, %(price_kzt)s, %(is_open)s,
+                        %(has_kaspi_red)s, %(updated_label)s, %(parsed_at)s
+                    )
+                    ON CONFLICT (drug_slug, pharmacy_id, city) DO UPDATE SET
+                        price_kzt = EXCLUDED.price_kzt,
+                        is_open = EXCLUDED.is_open,
+                        has_kaspi_red = EXCLUDED.has_kaspi_red,
+                        updated_label = EXCLUDED.updated_label,
+                        parsed_at = EXCLUDED.parsed_at
+                    """,
+                    offer,
+                )
+            connection.commit()
+
+    def save_iteka_price_history(self, points: list[dict[str, Any]]) -> None:
+        """Вставка точек истории цен (не upsert)."""
+        if not points:
+            return
+        with self._connect() as connection, connection.cursor() as cursor:
+            for point in points:
+                cursor.execute(
+                    """
+                    INSERT INTO iteka_drug_price_history (
+                        drug_slug, city, pharmacy_id, price_kzt, observed_at
+                    )
+                    VALUES (
+                        %(drug_slug)s, %(city)s, %(pharmacy_id)s, %(price_kzt)s, %(observed_at)s
+                    )
+                    """,
+                    point,
+                )
+            connection.commit()
+
+    def list_iteka_drugs(
+        self,
+        city: str,
+        q: str | None = None,
+        prescription: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Возвращает {total, limit, offset, items} с поиском и фильтрацией."""
+        where_clauses = ["city = %s", "is_active = TRUE"]
+        params: list[Any] = [city]
+
+        if q:
+            where_clauses.append("name ILIKE %s")
+            params.append(f"%{q}%")
+        if prescription is not None:
+            where_clauses.append("prescription_required = %s")
+            params.append(prescription)
+
+        where = " AND ".join(where_clauses)
+        count_query = cast(
+            Any, f"SELECT COUNT(*) AS total FROM iteka_drugs WHERE {where}"
+        )
+        data_query = cast(
+            Any,
+            f"SELECT drug_id, slug, name, city, image_url, prescription_required, "
+            f"pharmacy_count, parsed_at, is_active "
+            f"FROM iteka_drugs WHERE {where} ORDER BY name ASC LIMIT %s OFFSET %s",
+        )
+
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(count_query, params)
+            total = int(self._row_to_dict(cursor.fetchone())["total"])
+            cursor.execute(data_query, [*params, limit, offset])
+            rows = cursor.fetchall()
+
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": [self._row_to_dict(row) for row in rows],
+        }
+
+    def get_iteka_drug(self, slug: str, city: str) -> dict[str, Any] | None:
+        """Возвращает лекарство со всеми полями включая characteristics."""
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT slug, city, drug_id, name, image_url, prescription_required,
+                       pharmacy_count, characteristics, source_url, parsed_at, is_active
+                FROM iteka_drugs
+                WHERE slug = %s AND city = %s AND is_active = TRUE
+                """,
+                (slug, city),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return self._row_to_dict(row)
+
+    def get_iteka_drug_pharmacies(
+        self,
+        slug: str,
+        city: str,
+        sort_by: str = "price_asc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Возвращает {total, limit, offset, items} с аптеками и ценами по лекарству."""
+        order_by = {
+            "price_asc": "o.price_kzt ASC NULLS LAST",
+            "price_desc": "o.price_kzt DESC NULLS LAST",
+            "updated_at": "p.updated_at DESC",
+        }.get(sort_by, "o.price_kzt ASC NULLS LAST")
+
+        base = (
+            " FROM iteka_drug_offers o"
+            " JOIN iteka_pharmacies p ON p.pharmacy_id = o.pharmacy_id AND p.city = o.city"
+            " WHERE o.drug_slug = %s AND o.city = %s"
+        )
+        count_query = cast(Any, "SELECT COUNT(*) AS total" + base)
+        data_query = cast(
+            Any,
+            "SELECT p.pharmacy_id, p.name, p.href, p.url, p.address, p.latitude, p.longitude,"
+            " p.phones, p.is_crown, p.has_delivery, p.delivery_description,"
+            " o.is_open, o.has_kaspi_red, o.price_kzt, o.updated_label, o.parsed_at"
+            + base
+            + f" ORDER BY {order_by} LIMIT %s OFFSET %s",
+        )
+
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(count_query, (slug, city))
+            total = int(self._row_to_dict(cursor.fetchone())["total"])
+            cursor.execute(data_query, (slug, city, limit, offset))
+            rows = cursor.fetchall()
+
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": [self._row_to_dict(row) for row in rows],
+        }
+
+    def get_iteka_drug_price_history(
+        self, slug: str, city: str
+    ) -> list[dict[str, Any]]:
+        """Возвращает историю цен по лекарству (все аптеки), ORDER BY observed_at DESC."""
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, drug_slug, city, pharmacy_id, price_kzt, observed_at
+                FROM iteka_drug_price_history
+                WHERE drug_slug = %s AND city = %s
+                ORDER BY observed_at DESC
+                """,
+                (slug, city),
+            )
+            rows = cursor.fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def has_iteka_drug_offers(
+        self, slug: str, city: str, max_age_hours: int = 24
+    ) -> bool:
+        """True если есть хотя бы одно актуальное предложение по этому лекарству."""
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1 FROM iteka_drug_offers
+                WHERE drug_slug = %s AND city = %s
+                  AND parsed_at >= NOW() - (%s * INTERVAL '1 hour')
+                LIMIT 1
+                """,
+                (slug, city, max_age_hours),
+            )
+            return cursor.fetchone() is not None
+
+    def deactivate_missing_iteka_drugs(
+        self, city: str, active_slugs: list[str]
+    ) -> None:
+        """Ставит is_active=FALSE для лекарств города, которых нет в active_slugs."""
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE iteka_drugs
+                SET is_active = FALSE
+                WHERE city = %s
+                  AND is_active = TRUE
+                  AND NOT (slug = ANY(%s))
+                """,
+                (city, active_slugs),
+            )
+            connection.commit()
 
 
 def get_service_repository() -> ServiceRepository:
