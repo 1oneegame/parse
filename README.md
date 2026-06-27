@@ -1,234 +1,216 @@
-# MedServicePrice KDL Parser
+# MedServicePrice Backend
 
-FastAPI service for collecting and serving medical service prices from KDL Olymp. The current implementation stores data in Supabase Postgres, serves results from the database, and keeps the KDL HTML parser separate so more sources can be added later.
+Backend MVP for aggregating medical service prices in Kazakhstan.
 
-## What This Project Does
+Current implementation focuses on the **backend only** and covers:
 
-- Fetches KDL price list pages by city, for example `https://www.kdlolymp.kz/pricelist/astana`.
-- Parses service cards from the public HTML page.
-- Stores parsed services in PostgreSQL.
-- Serves cached data from PostgreSQL through a FastAPI endpoint.
-- Runs an automatic sync on startup and then repeats it every 24 hours.
+- public HTML parsing for `kdlolymp.kz`
+- PostgreSQL storage
+- separate raw fetch storage for audit
+- daily scheduled sync and manual sync endpoint
+- normalization against a seeded service catalog
+- unmatched queue for manual mapping
+- search, clinic card, compare, history and map-marker APIs
 
-## Current Scope
+## Implemented backend features
 
-This is the current MVP scope only.
+### Data collection
 
-- One FastAPI app entrypoint.
-- One KDL source parser.
-- Supabase Postgres storage.
-- Daily refresh job.
-- No service normalization yet.
-- No multi-source parser registry yet.
+- automatic sync on startup and then on schedule
+- manual sync via API
+- request delay between source requests
+- `robots.txt` check before fetching
+- sync run logging with status and error text
+- deduplication by `(source_name, city, href)`
+- deactivation of services missing from the latest sync
+- stale data policy: only active records parsed in the last 30 days are returned by search endpoints
+
+### Storage
+
+- `clinics` — clinic/source entity for search and clinic card
+- `service_records` — active service rows
+- `raw_fetches` — raw HTML fetches retained for audit
+- `sync_runs` — sync history
+- `service_catalog` — normalized service dictionary
+- `unmatched_queue` — unresolved raw service names
+- `price_history` — price snapshots
+
+### API
+
+- `/search`
+- `/catalog`
+- `/unmatched`
+- `/clinics`
+- `/clinics/{clinic_id}`
+- `/services/{service_id}/history`
+- `/compare`
+- `/map/clinics`
+- `/cities`
+- `/categories`
+- `/sync/{city}`
+- `/sync/status`
+
+## Project structure
+
+- `main.py` — FastAPI app and API routes
+- `parser.py` — KDL fetcher, robots/rate-limit logic, HTML parsing
+- `sync.py` — sync workflow and normalization integration
+- `db.py` — schema initialization and repository methods
+- `normalizer.py` — raw-to-catalog matcher
+- `catalog_seed.py` — seeded normalized service catalog
+- `scheduler.py` — daily background scheduler
+- `data.txt` — original hackathon requirements
 
 ## Requirements
 
-- Python 3.14+ with `venv`
-- Supabase Postgres or PostgreSQL 14+ or newer
-- Windows PowerShell or a similar shell
+- Python 3.12+
+- PostgreSQL 14+
+- `DATABASE_URL` environment variable
 
 ## Installation
 
-### 1. Clone or open the project
-
-Open the folder:
-
-`C:\Users\aizha\medhack\parse`
-
-### 2. Create a virtual environment
-
 ```powershell
 py -m venv .venv
-```
-
-### 3. Activate the virtual environment
-
-```powershell
 .\.venv\Scripts\Activate.ps1
-```
-
-If PowerShell blocks activation, run this once in the current terminal session:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-```
-
-### 4. Install dependencies
-
-```powershell
 pip install -r requirements.txt
 ```
 
-## Supabase Setup
+## Environment variables
 
-Create a Supabase project and copy the database connection strings from the Supabase dashboard.
-
-You need two URLs:
-
-- `DATABASE_URL` - runtime connection string used by the FastAPI app
-
-Example environment variables:
-
-```powershell
-$env:DATABASE_URL = "postgresql://postgres.[project-ref]:[password]@aws-0-[region].pooler.supabase.com:5432/postgres"
-```
-
-The Supabase dashboard shows the exact values under **Connect**.
-
-### Using a `.env` file
-
-You can store the values in a local `.env` file in the project root. The format must not use spaces around `=`:
+Required:
 
 ```env
-DATABASE_URL=postgresql://postgres.[project-ref]:[password]@aws-0-[region].pooler.supabase.com:5432/postgres
+DATABASE_URL=postgresql://user:password@host:5432/dbname
 ```
 
-Important: the app currently reads values from environment variables. If you keep them in `.env`, make sure your shell or launcher actually loads that file before starting `uvicorn`.
+Optional:
 
-For a ready-made template, copy [`.env.example`](.env.example) to `.env` and fill in your Supabase values.
+```env
+LOG_LEVEL=INFO
+SYNC_CITIES=astana,almaty,shymkent
+REQUEST_DELAY_SECONDS=1.0
+```
 
-## Running The App
-
-Start the API with Uvicorn:
+## Run
 
 ```powershell
 uvicorn main:app --reload
 ```
 
-The app will:
+On startup the app will:
 
-- validate the database connection,
-- create the required tables and indexes if they do not exist,
-- try to sync Astana data on startup,
-- start a background daily sync loop,
-- serve cached data from PostgreSQL.
+1. initialize or upgrade the schema,
+2. seed the normalization catalog,
+3. backfill clinic links for old records,
+4. start the background scheduler.
 
-## API
+## Main endpoints
 
-### Health check
+### Health
 
 ```http
 GET /
 ```
 
-Response:
-
-```json
-{
-  "message": "Ok"
-}
-```
-
-### Get services for a city
+### Manual sync
 
 ```http
-GET /pricelist/{city}
+POST /sync/astana
 ```
 
-Example:
+### Sync history
 
 ```http
-GET /pricelist/astana
+GET /sync/status
 ```
 
-Optional query parameter:
+### Search
 
-- `limit` - maximum number of records to return, from `1` to `1000`
-
-Example response:
-
-```json
-{
-  "city": "astana",
-  "count": 1,
-  "services": [
-    {
-      "service_id": 1,
-      "source_name": "kdlolymp",
-      "source_url": "https://www.kdlolymp.kz/pricelist/astana",
-      "city": "astana",
-      "service_name_raw": "Клинический анализ крови",
-      "category": "Гематология",
-      "price_kzt": 1000,
-      "duration_days": 1,
-      "currency": "KZT",
-      "href": "/services/test",
-      "url": "https://www.kdlolymp.kz/services/test",
-      "parsed_at": "2026-06-27T12:00:00Z",
-      "is_active": true
-    }
-  ]
-}
+```http
+GET /search?q=оак&city=astana&category=laboratory&min_price=500&max_price=5000&sort_by=price_asc
 ```
 
-If there is no cached data for the requested city, the API returns `404`.
+Supported query params:
 
-## How The Sync Works
-
-The current sync flow is:
-
-1. Fetch the KDL pricelist page for a city.
-2. Parse the HTML service cards.
-3. Convert price and duration into typed values.
-4. Upsert rows into Supabase Postgres.
-5. Mark the sync run as success or failure.
-
-The scheduler runs once on startup and then every 24 hours.
-
-## Data Model
-
-The database currently stores raw KDL-derived service rows with fields such as:
-
-- `service_id`
-- `source_name`
-- `source_url`
+- `q`
 - `city`
-- `service_name_raw`
 - `category`
-- `price_kzt`
-- `duration_days`
-- `currency`
-- `href`
-- `url`
-- `parsed_at`
-- `is_active`
+- `min_price`
+- `max_price`
+- `rating_min`
+- `has_online_booking`
+- `sort_by=price_asc|price_desc|updated_at|updated_at_asc`
+- `limit`
+- `offset`
 
-Sync history is stored separately in `sync_runs`.
+### Catalog for autocomplete
 
-## Project Structure
-
-- `main.py` - FastAPI app and route wiring
-- `parser.py` - KDL HTML parser and fetch helpers
-- `db.py` - PostgreSQL repository and connection handling
-- `sync.py` - KDL sync service that writes to PostgreSQL
-- `scheduler.py` - daily sync loop
-- `data.txt` - hackathon requirements and notes
-
-## Current Limitations
-
-- Only KDL Olymp is implemented right now.
-- Normalization and service dictionary matching are not implemented yet.
-- The daily scheduler currently seeds Astana on startup.
-- Other cities are supported in the parser, but they will only return data after they have been synced into PostgreSQL.
-- There is no separate manual sync endpoint yet.
-
-## MCP Notes
-
-If you want to use the Supabase MCP server from GitHub Copilot, authenticate it after adding the MCP entry in Copilot settings. The exact auth flow depends on your Copilot setup, but the server URL is:
-
-```text
-https://mcp.supabase.com/mcp?project_ref=nwswiwaskvmcddrdnhli
-
-## Why Alembic Was Removed
-
-Alembic is useful when you want versioned schema migrations as the database evolves. For this MVP, the project only has two tables and the schema is small enough to create automatically at startup, so the migration layer was removed to keep setup simpler.
-
-If the schema grows later, Alembic can be added back without changing the API layer.
+```http
+GET /catalog?q=кров
 ```
 
-## Next Planned Improvements
+### Add or update catalog entry
 
-- Add normalization and service dictionary matching.
-- Add more source parsers.
-- Add a manual sync endpoint.
-- Add freshness checks and better sync status reporting.
+```http
+POST /catalog
+Content-Type: application/json
+
+{
+  "name": "Общий анализ крови (ОАК)",
+  "category": "laboratory",
+  "synonyms": ["оак", "общий анализ крови"]
+}
+```
+
+### Unmatched queue
+
+```http
+GET /unmatched
+```
+
+### Resolve unmatched item
+
+```http
+POST /unmatched/12/resolve
+Content-Type: application/json
+
+{
+  "catalog_id": "...uuid..."
+}
+```
+
+### Clinics
+
+```http
+GET /clinics?city=astana
+GET /clinics/{clinic_id}
+```
+
+### Price history
+
+```http
+GET /services/{service_id}/history
+```
+
+### Compare clinics
+
+```http
+GET /compare?clinic_ids=<uuid1>&clinic_ids=<uuid2>&q=оак
+```
+
+### Clinic markers for map UIs
+
+```http
+GET /map/clinics?city=astana
+```
+
+## Current limitations
+
+- only one source parser is implemented right now: `kdlolymp.kz`
+- different sites still need separate parser analysis and source-specific extractors
+- geocoordinates depend on what is available in the source page metadata
+- rating and online booking filters are structurally supported, but source coverage depends on parsed data
+
+## Notes on TЗ alignment
+
+This backend now covers the core backend requirements from `data.txt` except multi-source parser implementation and frontend UI. The code is structured so that new source-specific parsers can be added later without rewriting the storage and API layers.

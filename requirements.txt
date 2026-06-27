@@ -9,6 +9,7 @@ colorama==0.4.6
 fastapi==0.138.1
 h11==0.16.0
 idna==3.18
+psycopg-pool==3.2.7
 python-dotenv==1.1.1
 pydantic==2.13.4
 pydantic_core==2.46.4
